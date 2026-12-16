@@ -32,10 +32,12 @@ describe('safe config writes', () => {
     const existing = JSON.stringify({
       schemaVersion: 1,
       config: {
-        providerConfigRules: { providerRules: [
-          { providerId: 'local', providerName: 'Mine' },
-          { providerId: 'freellmapi', providerName: 'Old' },
-        ] },
+        providerConfigRules: {
+          providerRules: [
+            { providerId: 'local', providerName: 'Mine' },
+            { providerId: 'freellmapi', providerName: 'Old' },
+          ]
+        },
         modelConfigRules: {
           providerModelRules: [{ providerId: 'local', modelId: 'm' }, { providerId: 'freellmapi', modelId: 'gone' }],
           manualProviderModelRules: [{ providerId: 'freellmapi', modelId: 'fast' }, { providerId: 'local', modelId: 'x' }],
@@ -277,7 +279,7 @@ describe('safe config writes', () => {
         'llm-pi-ai': {
           providers: {
             freellmapi: {
-              baseURL: 'http://localhost:3001/v1',
+              baseURL: 'http://localhost:3002/v1',
               models: [{ id: 'auto' }],
             },
           },
@@ -293,7 +295,7 @@ describe('safe config writes', () => {
     expect(once).toContain('# my settings');
     expect(once).toContain('# keep me');
     expect(once).toContain('apiKeyEnv: ANTHROPIC_API_KEY');
-    expect(once).toContain('baseURL: http://localhost:3001/v1');
+    expect(once).toContain('baseURL: http://localhost:3002/v1');
     expect(once).not.toContain('http://old:1/v1');
     expect(once).not.toContain('stale');
     expect(once).toContain('provider: freellmapi');
@@ -533,7 +535,7 @@ describe('safe config writes', () => {
       '[[providers]]',
       'name = "freellmapi"',
       'kind = "openai"',
-      'base_url = "http://localhost:3001/v1"',
+      'base_url = "http://localhost:3002/v1"',
       'models = ["auto"]',
     ].join('\n');
     const merged = renderFile({ path: '/unused', format: 'toml', content: generated }, existing);
@@ -547,7 +549,7 @@ describe('safe config writes', () => {
     expect(merged).toContain('[[plugins]]\nname = "freellmapi"\ncommand = "keep-me"');
     expect(merged.match(/^\[\[providers\]\]$/gm)).toHaveLength(2);
     expect(merged).not.toContain('stale');
-    expect(merged).toContain('base_url = "http://localhost:3001/v1"');
+    expect(merged).toContain('base_url = "http://localhost:3002/v1"');
     expect(renderFile({ path: '/unused', format: 'toml', content: generated }, merged)).toBe(merged);
   });
 
@@ -568,8 +570,10 @@ describe('safe config writes', () => {
   });
 
   it('merges Cordis profile overlays by id and keeps other providers and comments', () => {
-    const file = { format: 'yaml-entries' as const, path: 'cordis.patch.yml',
-      value: { 'llm-pi-ai': { providers: { freellmapi: { apiKeyEnv: 'FREELLMAPI_API_KEY' } } } } };
+    const file = {
+      format: 'yaml-entries' as const, path: 'cordis.patch.yml',
+      value: { 'llm-pi-ai': { providers: { freellmapi: { apiKeyEnv: 'FREELLMAPI_API_KEY' } } } }
+    };
     const existing = '# user overlay\n- id: llm-pi-ai\n  config:\n    providers:\n      existing: {apiKeyEnv: KEEP}\n- id: hmr\n  disabled: true\n';
     const rendered = renderFile(file, existing);
     expect(rendered).toContain('# user overlay');
