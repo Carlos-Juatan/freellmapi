@@ -190,6 +190,7 @@ const MODEL_JOINS = `
 // PUT below, which writes the row into the chain. Nothing is persisted by GET.
 const PROFILE_CHAIN_SQL = `
     SELECT m.id AS model_db_id, pm.priority AS chain_priority, pm.enabled AS chain_enabled,
+           COALESCE(pm.manual_override, 0) AS manual_override,
            fc.priority AS catalog_priority,
 ${MODEL_COLUMNS}
     FROM models m
@@ -311,6 +312,7 @@ fallbackRouter.get('/', (req: Request, res: Response) => {
       penalty: penalty?.penalty ?? 0,
       rateLimitHits: penalty?.count ?? 0,
       enabled: r.enabled === 1,
+      manualOverride: r.manual_override === 1,
       platform: r.platform,
       modelId: r.model_id,
       displayName: r.display_name,
@@ -417,16 +419,28 @@ fallbackRouter.put('/', (req: Request, res: Response) => {
   const writeAll = activeProfileId != null
     ? (() => {
         const known = knownModelIds(db);
+        const existingRows = new Map(
+          (db.prepare('SELECT model_db_id, enabled, COALESCE(manual_override, 0) AS manual_override FROM profile_models WHERE profile_id = ?')
+            .all(activeProfileId) as { model_db_id: number; enabled: number; manual_override: number }[])
+            .map(r => [r.model_db_id, r]),
+        );
         const upsert = db.prepare(`
-          INSERT INTO profile_models (profile_id, model_db_id, priority, enabled)
-          VALUES (?, ?, ?, ?)
+          INSERT INTO profile_models (profile_id, model_db_id, priority, enabled, manual_override)
+          VALUES (?, ?, ?, ?, ?)
           ON CONFLICT(profile_id, model_db_id)
-          DO UPDATE SET priority = excluded.priority, enabled = excluded.enabled
+          DO UPDATE SET priority = excluded.priority, enabled = excluded.enabled, manual_override = excluded.manual_override
         `);
         return db.transaction(() => {
           for (const entry of parsed.data) {
             if (!known.has(entry.modelDbId)) continue;
-            upsert.run(activeProfileId, entry.modelDbId, entry.priority, entry.enabled ? 1 : 0);
+            const nextEnabled = entry.enabled ? 1 : 0;
+            const prev = existingRows.get(entry.modelDbId);
+            // Mark as manual override only when the user actually toggles enabled
+            // (new row enabled by hand, or existing row flipped). Pure reorders keep it.
+            const manualOverride = prev
+              ? (prev.enabled !== nextEnabled ? 1 : prev.manual_override)
+              : (nextEnabled === 1 ? 1 : 0);
+            upsert.run(activeProfileId, entry.modelDbId, entry.priority, nextEnabled, manualOverride);
           }
         });
       })()

@@ -1,13 +1,22 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Check, ChevronDown, Layers, ListFilter, Pencil, Plus, Trash2 } from 'lucide-react'
+import { Check, ChevronDown, Layers, ListFilter, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { useI18n } from '@/i18n'
 import { apiFetch, type ApiError } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip } from '@/components/tooltip'
-import { matchesKeywords, parseKeywords } from '@/lib/chain-keywords'
+import { parseKeywords } from '@/lib/chain-keywords'
+import {
+  FILTER_RULE_FIELDS,
+  SIZE_TIER_LABELS,
+  isBooleanFilterField,
+  parseFilterRules,
+  type FilterRule,
+  type FilterRuleField,
+  type FilterRuleOp,
+} from '@/lib/chain-filters'
 
 // Named fallback chains (#960/#895). The backend /api/profiles CRUD is
 // complete and every chain is listed as an `auto:<name>` model in /v1/models;
@@ -49,13 +58,54 @@ export interface Chain {
   // contains an include word (and no exclude word) joins this chain on sync.
   include_keywords?: string | null
   exclude_keywords?: string | null
+  // Composable range/capability filter rules (JSON array in DB).
+  filter_rules?: string | null
   created_at: string
 }
 
-interface CatalogRow {
+interface RuleDiffItem {
+  modelDbId: number
   modelId: string
   displayName: string
-  retiredUpstream?: boolean
+  platform: string
+}
+
+interface ManualConflictItem extends RuleDiffItem {
+  currentEnabled: boolean
+  ruleWantsEnabled: boolean
+}
+
+interface RulesPreview {
+  matchCount: number
+  matchedIds: number[]
+  hasRules: boolean
+  toAdd: RuleDiffItem[]
+  toDisable: RuleDiffItem[]
+  manualConflicts: ManualConflictItem[]
+  manualKeptCount: number
+}
+
+export const PREVIEW_FILTER_QUERY_KEY = ['chains', 'previewFilter'] as const
+
+export interface ChainPreviewFilter {
+  chainId: number
+  chainName: string
+  modelDbIds: number[]
+}
+
+function defaultRule(): FilterRule {
+  return { field: 'contextWindow', op: 'gte', value: 64000 }
+}
+
+function defaultValueForField(field: FilterRuleField): Pick<FilterRule, 'op' | 'value' | 'min' | 'max'> {
+  if (isBooleanFilterField(field)) return { op: 'eq', value: true }
+  if (field === 'sizeTier') return { op: 'gte', value: 2 }
+  if (field === 'contextWindow') return { op: 'gte', value: 64000 }
+  if (field === 'monthlyBudget') return { op: 'gte', value: 1000000 }
+  if (field === 'reliability' || field === 'speedScore' || field === 'intelligenceScore' || field === 'overallScore') {
+    return { op: 'gte', value: 70 }
+  }
+  return { op: 'lte', value: 100 }
 }
 
 export function ChainManager() {
@@ -72,10 +122,13 @@ export function ChainManager() {
   const [renamingId, setRenamingId] = useState<number | null>(null)
   const [renameDraft, setRenameDraft] = useState('')
   const [renameError, setRenameError] = useState('')
-  // Keyword rules editor: one chain at a time, like rename.
+  // Rules editor: one chain at a time, like rename.
   const [rulesId, setRulesId] = useState<number | null>(null)
   const [includeDraft, setIncludeDraft] = useState('')
   const [excludeDraft, setExcludeDraft] = useState('')
+  const [filterDraft, setFilterDraft] = useState<FilterRule[]>([])
+  const [previewResult, setPreviewResult] = useState<RulesPreview | null>(null)
+  const [conflictResolution, setConflictResolution] = useState<Record<string, 'keep' | 'apply'>>({})
   const [rulesError, setRulesError] = useState('')
 
   const { data: chains = [] } = useQuery<Chain[]>({
@@ -87,25 +140,40 @@ export function ChainManager() {
     queryFn: () => apiFetch('/api/profiles/active'),
   })
 
-  // The catalog, for the live "matches now" preview. Only loaded while the
-  // rules editor is open.
-  const { data: catalog = [] } = useQuery<CatalogRow[]>({
-    queryKey: ['fallback'],
-    queryFn: () => apiFetch('/api/fallback'),
-    enabled: rulesId !== null,
-  })
-  const preview = useMemo(() => {
-    const include = parseKeywords(includeDraft)
-    if (include.length === 0) return []
-    const exclude = parseKeywords(excludeDraft)
-    const seen = new Set<string>()
-    return catalog.filter(row => {
-      // Retired models stay out when the rule is saved, so leave them out here.
-      if (row.retiredUpstream || seen.has(row.modelId) || !matchesKeywords(row.modelId, include, exclude)) return false
-      seen.add(row.modelId)
-      return true
-    })
-  }, [catalog, includeDraft, excludeDraft])
+  const clearPreview = () => {
+    setPreviewResult(null)
+    setConflictResolution({})
+    queryClient.setQueryData<ChainPreviewFilter | null>(PREVIEW_FILTER_QUERY_KEY, null)
+  }
+
+  const updateFilterRule = (index: number, patch: Partial<FilterRule>) => {
+    setFilterDraft(prev => prev.map((r, i) => (i === index ? { ...r, ...patch } : r)))
+    clearPreview()
+  }
+
+  const changeRuleField = (index: number, field: FilterRuleField) => {
+    const defaults = defaultValueForField(field)
+    setFilterDraft(prev => prev.map((r, i) => (i === index ? { field, ...defaults } : r)))
+    clearPreview()
+  }
+
+  const changeRuleOp = (index: number, op: FilterRuleOp) => {
+    setFilterDraft(prev => prev.map((r, i) => {
+      if (i !== index) return r
+      if (op === 'between') {
+        const base = typeof r.value === 'number' ? r.value : (r.field === 'sizeTier' ? 2 : 0)
+        return { field: r.field, op, min: r.min ?? base, max: r.max ?? (r.field === 'sizeTier' ? 4 : base) }
+      }
+      const base = typeof r.value === 'number' ? r.value : (typeof r.min === 'number' ? r.min : 0)
+      return { field: r.field, op, value: base }
+    }))
+    clearPreview()
+  }
+
+  const removeFilterRule = (index: number) => {
+    setFilterDraft(prev => prev.filter((_, i) => i !== index))
+    clearPreview()
+  }
 
   const invalidate = async () => {
     // Resolve WHICH chain is active before refreshing anything keyed on it
@@ -154,15 +222,58 @@ export function ChainManager() {
       apiFetch(`/api/profiles/${profileId}`, { method: 'DELETE' }),
     onSuccess: invalidate,
   })
+  const previewRules = useMutation({
+    mutationFn: ({ profileId, include, exclude, filterRules }: { profileId: number; chainName: string; include: string; exclude: string; filterRules: FilterRule[] }) =>
+      apiFetch<RulesPreview>(`/api/profiles/${profileId}/rules/preview`, {
+        method: 'POST',
+        body: JSON.stringify({
+          include_keywords: include || null,
+          exclude_keywords: exclude || null,
+          filter_rules: filterRules.length > 0 ? filterRules : null,
+        }),
+      }),
+    onSuccess: (data, vars) => {
+      setPreviewResult(data)
+      queryClient.setQueryData<ChainPreviewFilter | null>(
+        PREVIEW_FILTER_QUERY_KEY,
+        data.hasRules ? { chainId: vars.profileId, chainName: vars.chainName, modelDbIds: data.matchedIds } : null,
+      )
+      const initial: Record<string, 'keep' | 'apply'> = {}
+      for (const c of data.manualConflicts) initial[String(c.modelDbId)] = 'keep'
+      setConflictResolution(initial)
+      setRulesError('')
+    },
+    onError: (error: ApiError) => setRulesError(error.message || t('chains.rulesFailed')),
+  })
   const saveRules = useMutation({
-    mutationFn: ({ profileId, include, exclude }: { profileId: number; include: string; exclude: string }) =>
+    mutationFn: ({
+      profileId,
+      include,
+      exclude,
+      filterRules,
+      resolution,
+    }: {
+      profileId: number
+      include: string
+      exclude: string
+      filterRules: FilterRule[]
+      resolution: Record<string, 'keep' | 'apply'>
+    }) =>
       apiFetch(`/api/profiles/${profileId}`, {
         method: 'PUT',
-        body: JSON.stringify({ include_keywords: include || null, exclude_keywords: exclude || null }),
+        body: JSON.stringify({
+          include_keywords: include || null,
+          exclude_keywords: exclude || null,
+          filter_rules: filterRules.length > 0 ? filterRules : null,
+          reapply_rules: true,
+          conflict_resolution: resolution,
+          default_conflict_action: 'keep',
+        }),
       }),
     onSuccess: () => {
       invalidate()
       setRulesId(null)
+      clearPreview()
       setRulesError('')
     },
     onError: (error: ApiError) => setRulesError(error.message || t('chains.rulesFailed')),
@@ -297,6 +408,13 @@ export function ChainManager() {
                       </span>
                     </Tooltip>
                   )}
+                  {parseFilterRules(chain.filter_rules).length > 0 && (
+                    <Tooltip text={t('chains.filterCountHint')}>
+                      <span className="cursor-help rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums">
+                        {t('chains.filterCount', { count: parseFilterRules(chain.filter_rules).length })}
+                      </span>
+                    </Tooltip>
+                  )}
                   {/* Rank this chain's own models by its own preset. Rendered
                       for every chain because a NULL value is itself meaningful
                       ("inherit"), and the operator needs to see which it is. */}
@@ -338,20 +456,23 @@ export function ChainManager() {
                   {!isProtected && (
                     <Tooltip text={t('chains.rulesHint')}>
                       <Button
-                        variant="ghost"
+                        variant={rulesId === chain.id ? 'secondary' : 'outline'}
                         size="sm"
-                        className="h-7 px-2 text-xs text-muted-foreground"
+                        className="mr-1 h-7 gap-1 px-2 text-xs"
                         aria-label={t('chains.rules')}
                         aria-expanded={rulesId === chain.id}
                         onClick={() => {
-                          if (rulesId === chain.id) { setRulesId(null); return }
+                          if (rulesId === chain.id) { setRulesId(null); clearPreview(); return }
                           setRulesId(chain.id)
                           setRulesError('')
                           setIncludeDraft(chain.include_keywords ?? '')
                           setExcludeDraft(chain.exclude_keywords ?? '')
+                          setFilterDraft(parseFilterRules(chain.filter_rules))
+                          clearPreview()
                         }}
                       >
                         <ListFilter className="size-3.5" />
+                        <span>{t('chains.rulesButton')}</span>
                       </Button>
                     </Tooltip>
                   )}
@@ -395,7 +516,7 @@ export function ChainManager() {
                 </div>
                 {rulesId === chain.id && (
                   <form
-                    className="mt-1 space-y-2 rounded-xl bg-muted/50 px-3 py-3"
+                    className="mt-1 space-y-3 rounded-xl bg-muted/50 px-3 py-3"
                     onSubmit={e => {
                       e.preventDefault()
                       if (saveRules.isPending) return
@@ -403,6 +524,8 @@ export function ChainManager() {
                         profileId: chain.id,
                         include: parseKeywords(includeDraft).join(', '),
                         exclude: parseKeywords(excludeDraft).join(', '),
+                        filterRules: filterDraft,
+                        resolution: conflictResolution,
                       })
                     }}
                   >
@@ -410,9 +533,8 @@ export function ChainManager() {
                       <label className="space-y-1 text-xs text-muted-foreground">
                         <span>{t('chains.rulesInclude')}</span>
                         <Input
-                          autoFocus
                           value={includeDraft}
-                          onChange={e => setIncludeDraft(e.target.value)}
+                          onChange={e => { setIncludeDraft(e.target.value); clearPreview() }}
                           placeholder={t('chains.rulesIncludePlaceholder')}
                           className="h-8 text-sm text-foreground"
                         />
@@ -421,36 +543,273 @@ export function ChainManager() {
                         <span>{t('chains.rulesExclude')}</span>
                         <Input
                           value={excludeDraft}
-                          onChange={e => setExcludeDraft(e.target.value)}
+                          onChange={e => { setExcludeDraft(e.target.value); clearPreview() }}
                           placeholder={t('chains.rulesExcludePlaceholder')}
                           className="h-8 text-sm text-foreground"
                         />
                       </label>
                     </div>
-                    {parseKeywords(includeDraft).length > 0 && (
-                      preview.length === 0
-                        ? <p className="text-xs text-muted-foreground">{t('chains.rulesNone')}</p>
-                        : (
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-medium">{t('chains.rulesMatches', { count: preview.length })}</span>
-                            {preview.slice(0, 8).map(row => (
-                              <code key={row.modelId} className="rounded bg-background px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                                {row.modelId}
-                              </code>
-                            ))}
-                            {preview.length > 8 && (
-                              <span className="text-[11px] text-muted-foreground">{t('chains.rulesMore', { count: preview.length - 8 })}</span>
-                            )}
+
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-muted-foreground">{t('chains.filterRulesTitle')}</span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-6 gap-1 px-2 text-[11px]"
+                          onClick={() => { setFilterDraft(prev => [...prev, defaultRule()]); clearPreview() }}
+                        >
+                          <Plus className="size-3" />
+                          {t('chains.filterAddRule')}
+                        </Button>
+                      </div>
+
+                      {filterDraft.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">{t('chains.filterEmpty')}</p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {filterDraft.map((rule, idx) => {
+                            const isBool = isBooleanFilterField(rule.field)
+                            const isTier = rule.field === 'sizeTier'
+                            return (
+                              <div key={idx} className="flex flex-wrap items-center gap-1.5 rounded-lg bg-background/80 p-1.5">
+                                <select
+                                  value={rule.field}
+                                  onChange={e => changeRuleField(idx, e.target.value as FilterRuleField)}
+                                  aria-label={t('chains.filterField')}
+                                  className="h-7 rounded-md border border-input bg-background px-1.5 text-xs"
+                                >
+                                  {FILTER_RULE_FIELDS.map(f => (
+                                    <option key={f} value={f}>{t(`chains.field.${f}`)}</option>
+                                  ))}
+                                </select>
+
+                                {!isBool && (
+                                  <select
+                                    value={rule.op}
+                                    onChange={e => changeRuleOp(idx, e.target.value as FilterRuleOp)}
+                                    aria-label={t('chains.filterOperator')}
+                                    className="h-7 rounded-md border border-input bg-background px-1.5 text-xs"
+                                  >
+                                    <option value="gte">{t('chains.op.gte')}</option>
+                                    <option value="lte">{t('chains.op.lte')}</option>
+                                    <option value="between">{t('chains.op.between')}</option>
+                                    <option value="eq">{t('chains.op.eq')}</option>
+                                  </select>
+                                )}
+
+                                {isBool ? (
+                                  <select
+                                    value={rule.value === false ? 'false' : 'true'}
+                                    onChange={e => updateFilterRule(idx, { op: 'eq', value: e.target.value === 'true' })}
+                                    className="h-7 rounded-md border border-input bg-background px-1.5 text-xs"
+                                  >
+                                    <option value="true">{t('chains.boolYes')}</option>
+                                    <option value="false">{t('chains.boolNo')}</option>
+                                  </select>
+                                ) : rule.op === 'between' ? (
+                                  <>
+                                    {isTier ? (
+                                      <>
+                                        <select
+                                          value={rule.min ?? 1}
+                                          onChange={e => updateFilterRule(idx, { min: Number(e.target.value) })}
+                                          className="h-7 rounded-md border border-input bg-background px-1.5 text-xs"
+                                        >
+                                          {SIZE_TIER_LABELS.map(tier => (
+                                            <option key={tier.value} value={tier.value}>{tier.label}</option>
+                                          ))}
+                                        </select>
+                                        <span className="text-[11px] text-muted-foreground">{t('chains.op.and')}</span>
+                                        <select
+                                          value={rule.max ?? 4}
+                                          onChange={e => updateFilterRule(idx, { max: Number(e.target.value) })}
+                                          className="h-7 rounded-md border border-input bg-background px-1.5 text-xs"
+                                        >
+                                          {SIZE_TIER_LABELS.map(tier => (
+                                            <option key={tier.value} value={tier.value}>{tier.label}</option>
+                                          ))}
+                                        </select>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Input
+                                          type="number"
+                                          value={rule.min ?? ''}
+                                          onChange={e => updateFilterRule(idx, { min: e.target.value === '' ? null : Number(e.target.value) })}
+                                          placeholder={t('chains.filterMin')}
+                                          className="h-7 w-28 text-xs tabular-nums"
+                                        />
+                                        <span className="text-[11px] text-muted-foreground">{t('chains.op.and')}</span>
+                                        <Input
+                                          type="number"
+                                          value={rule.max ?? ''}
+                                          onChange={e => updateFilterRule(idx, { max: e.target.value === '' ? null : Number(e.target.value) })}
+                                          placeholder={t('chains.filterMax')}
+                                          className="h-7 w-28 text-xs tabular-nums"
+                                        />
+                                      </>
+                                    )}
+                                  </>
+                                ) : isTier ? (
+                                  <select
+                                    value={typeof rule.value === 'number' ? rule.value : 2}
+                                    onChange={e => updateFilterRule(idx, { value: Number(e.target.value) })}
+                                    className="h-7 rounded-md border border-input bg-background px-1.5 text-xs"
+                                  >
+                                    {SIZE_TIER_LABELS.map(tier => (
+                                      <option key={tier.value} value={tier.value}>{tier.label}</option>
+                                    ))}
+                                  </select>
+                                ) : (
+                                  <Input
+                                    type="number"
+                                    value={typeof rule.value === 'number' ? rule.value : ''}
+                                    onChange={e => updateFilterRule(idx, { value: e.target.value === '' ? null : Number(e.target.value) })}
+                                    placeholder={t('chains.filterValue')}
+                                    className="h-7 w-28 text-xs tabular-nums"
+                                  />
+                                )}
+
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="ml-auto h-7 px-1.5 text-muted-foreground hover:text-rose-600"
+                                  aria-label={t('chains.filterRemoveRule')}
+                                  onClick={() => removeFilterRule(idx)}
+                                >
+                                  <X className="size-3.5" />
+                                </Button>
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {previewResult && (
+                      <div className="space-y-2 rounded-lg border bg-background/70 p-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium tabular-nums">
+                            {t('chains.rulesMatches', { count: previewResult.matchCount })}
+                          </span>
+                          <span className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+                            +{previewResult.toAdd.length} {t('chains.previewAdd')}
+                          </span>
+                          <span className="text-rose-600 dark:text-rose-400 tabular-nums">
+                            -{previewResult.toDisable.length} {t('chains.previewDisable')}
+                          </span>
+                          {previewResult.manualConflicts.length > 0 && (
+                            <span className="text-amber-600 dark:text-amber-400 tabular-nums">
+                              {t('chains.previewConflicts', { count: previewResult.manualConflicts.length })}
+                            </span>
+                          )}
+                        </div>
+
+                        {previewResult.manualConflicts.length > 0 && (
+                          <div className="space-y-1.5 border-t pt-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-medium text-muted-foreground">
+                                {t('chains.conflictTitle')}
+                              </span>
+                              <div className="flex gap-1">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[11px]"
+                                  onClick={() => {
+                                    const next: Record<string, 'keep' | 'apply'> = {}
+                                    for (const c of previewResult.manualConflicts) next[String(c.modelDbId)] = 'keep'
+                                    setConflictResolution(next)
+                                  }}
+                                >
+                                  {t('chains.conflictKeepAll')}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-6 px-1.5 text-[11px]"
+                                  onClick={() => {
+                                    const next: Record<string, 'keep' | 'apply'> = {}
+                                    for (const c of previewResult.manualConflicts) next[String(c.modelDbId)] = 'apply'
+                                    setConflictResolution(next)
+                                  }}
+                                >
+                                  {t('chains.conflictApplyAll')}
+                                </Button>
+                              </div>
+                            </div>
+                            <div className="max-h-40 space-y-1 overflow-y-auto">
+                              {previewResult.manualConflicts.map(conflict => {
+                                const choice = conflictResolution[String(conflict.modelDbId)] ?? 'keep'
+                                return (
+                                  <div
+                                    key={conflict.modelDbId}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1"
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <code className="truncate font-mono text-[11px]">{conflict.modelId}</code>
+                                      <span className="ml-1.5 text-[10px] text-muted-foreground">
+                                        {conflict.platform} · {conflict.currentEnabled ? t('chains.stateOn') : t('chains.stateOff')} ({t('chains.stateManual')}) → {conflict.ruleWantsEnabled ? t('chains.stateOn') : t('chains.stateOff')} ({t('chains.stateRule')})
+                                      </span>
+                                    </div>
+                                    <div className="flex gap-1">
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant={choice === 'keep' ? 'secondary' : 'ghost'}
+                                        className="h-6 px-2 text-[10px]"
+                                        onClick={() => setConflictResolution(prev => ({ ...prev, [String(conflict.modelDbId)]: 'keep' }))}
+                                      >
+                                        {t('chains.conflictKeep')}
+                                      </Button>
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant={choice === 'apply' ? 'secondary' : 'ghost'}
+                                        className="h-6 px-2 text-[10px]"
+                                        onClick={() => setConflictResolution(prev => ({ ...prev, [String(conflict.modelDbId)]: 'apply' }))}
+                                      >
+                                        {t('chains.conflictApply')}
+                                      </Button>
+                                    </div>
+                                  </div>
+                                )
+                              })}
+                            </div>
                           </div>
-                        )
+                        )}
+                      </div>
                     )}
-                    <p className="text-[11px] text-muted-foreground">{t('chains.rulesNote')}</p>
+
+                    <p className="text-[11px] text-muted-foreground">{t('chains.rulesNoteAnd')}</p>
                     {rulesError && <p className="text-xs text-rose-600 dark:text-rose-400">{rulesError}</p>}
-                    <div className="flex gap-2">
-                      <Button type="submit" size="sm" variant="secondary" className="h-7 px-2 text-xs" disabled={saveRules.isPending}>
-                        {t('common.save')}
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 gap-1 px-2 text-xs"
+                        disabled={previewRules.isPending}
+                        onClick={() => previewRules.mutate({
+                          profileId: chain.id,
+                          chainName: chain.name,
+                          include: parseKeywords(includeDraft).join(', '),
+                          exclude: parseKeywords(excludeDraft).join(', '),
+                          filterRules: filterDraft,
+                        })}
+                      >
+                        <RefreshCw className={`size-3 ${previewRules.isPending ? 'animate-spin' : ''}`} />
+                        {t('chains.previewRefilter')}
                       </Button>
-                      <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setRulesId(null)}>
+                      <Button type="submit" size="sm" variant="secondary" className="h-7 px-2 text-xs" disabled={saveRules.isPending}>
+                        {t('chains.saveAndApply')}
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { setRulesId(null); clearPreview() }}>
                         {t('common.cancel')}
                       </Button>
                     </div>

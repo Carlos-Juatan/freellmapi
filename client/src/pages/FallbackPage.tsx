@@ -53,7 +53,7 @@ import { PeakHoursControls } from '@/components/peak-hours-controls'
 import { ReliabilityFloorControl } from '@/components/reliability-floor-control'
 import { ProviderMomentControl } from '@/components/provider-moment-control'
 import { DecisionRoutingPopover, DecisionSetupGuide } from '@/components/decision-routing-popover'
-import { ChainManager } from '@/components/chain-manager'
+import { ChainManager, PREVIEW_FILTER_QUERY_KEY, type ChainPreviewFilter } from '@/components/chain-manager'
 
 // `tKey` is the i18n suffix under `strategies.*` (label) and `strategies.*Blurb`.
 // It differs from the routing `key` for Manual, whose strategy id is 'priority'.
@@ -112,7 +112,18 @@ export default function FallbackPage() {
   const [search, setSearch] = useState('')
   const [filterVision, setFilterVision] = useState(false)
   const [filterTools, setFilterTools] = useState(false)
+  const [filterInGroup, setFilterInGroup] = useState(false)
   const [minContext, setMinContext] = useState(0)
+
+  const { data: previewFilter = null } = useQuery<ChainPreviewFilter | null>({
+    queryKey: PREVIEW_FILTER_QUERY_KEY,
+    queryFn: () => null,
+    enabled: false,
+  })
+  const previewIdSet = useMemo(
+    () => (previewFilter ? new Set(previewFilter.modelDbIds) : null),
+    [previewFilter],
+  )
 
   // The table edits the ACTIVE chain, so it is part of this query's identity
   // (#1021): keyed on 'fallback' alone, switching chains in the manager below
@@ -303,14 +314,16 @@ export default function FallbackPage() {
   // unfiltered manual chain (reordering a filtered subset would be ambiguous).
   const rankByKey = useMemo(() => new Map(orderedGroups.map((g, i) => [g.key, i + 1])), [orderedGroups])
   const query = search.trim().toLowerCase()
-  const filtersActive = query !== '' || filterVision || filterTools || minContext > 0
+  const filtersActive = query !== '' || filterVision || filterTools || filterInGroup || minContext > 0 || previewIdSet !== null
   const visibleGroups = useMemo(() => orderedGroups.filter(g => {
+    if (previewIdSet && !g.members.some(m => previewIdSet.has(m.modelDbId))) return false
+    if (filterInGroup && !g.members.some(m => m.enabled)) return false
     if (filterVision && !g.members.some(m => m.supportsVision)) return false
     if (filterTools && !g.members.some(m => m.supportsTools)) return false
     if (minContext > 0 && groupMaxContext(g.members) < minContext) return false
     if (query && !groupMatchesQuery(g, query)) return false
     return true
-  }), [orderedGroups, filterVision, filterTools, minContext, query])
+  }), [orderedGroups, previewIdSet, filterInGroup, filterVision, filterTools, minContext, query])
   // Sorting by the On column (#2162) only reorders the view: ranks and the
   // saved chain are untouched. Like filtering, it turns drag-to-reorder off,
   // since dragging within a re-sorted list would not map onto the chain.
@@ -651,6 +664,25 @@ export default function FallbackPage() {
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {previewFilter && (
+                  <button
+                    type="button"
+                    onClick={() => queryClient.setQueryData<ChainPreviewFilter | null>(PREVIEW_FILTER_QUERY_KEY, null)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-foreground/30 bg-foreground px-3 py-1.5 text-xs font-medium text-background transition-colors"
+                  >
+                    <span className="tabular-nums">
+                      {t('models.previewFilterChip', { name: previewFilter.chainName, count: previewFilter.modelDbIds.length })}
+                    </span>
+                    <X className="size-3.5" />
+                  </button>
+                )}
+                <button
+                  onClick={() => setFilterInGroup(v => !v)}
+                  aria-pressed={filterInGroup}
+                  className={`px-3 py-1.5 text-xs rounded-lg border transition-colors ${filterInGroup ? 'bg-foreground text-background border-foreground font-medium' : 'text-muted-foreground hover:text-foreground hover:bg-muted'}`}
+                >
+                  {t('models.inGroup')}
+                </button>
                 <button
                   onClick={() => setFilterVision(v => !v)}
                   aria-pressed={filterVision}

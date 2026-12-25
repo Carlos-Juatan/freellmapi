@@ -9,7 +9,24 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { getDb } from '../db/index.js';
 import { monthlyBudgetScore } from '../lib/budget.js';
-import { applyKeywordRule, MAX_KEYWORDS, MAX_KEYWORD_LENGTH, normalizeKeywords, parseKeywords } from '../services/profile-models.js';
+import {
+  applyProfileRules,
+  MAX_KEYWORDS,
+  MAX_KEYWORD_LENGTH,
+  normalizeKeywords,
+  parseKeywords,
+  previewProfileRules,
+  type ModelScoreSnapshot,
+} from '../services/profile-models.js';
+import { getRoutingScores } from '../services/router.js';
+import {
+  FILTER_RULE_FIELDS,
+  MAX_FILTER_RULES,
+  isBooleanFilterField,
+  isPercentFilterField,
+  serializeFilterRules,
+  type FilterRule,
+} from '../lib/chain-filters.js';
 
 export const profilesRouter = Router();
 
@@ -52,6 +69,50 @@ const keywordsSchema = z.string()
   .refine(value => parseKeywords(value).every(word => word.length <= MAX_KEYWORD_LENGTH),
     `A keyword can be at most ${MAX_KEYWORD_LENGTH} characters`);
 
+const filterRuleSchema = z.object({
+  field: z.enum(FILTER_RULE_FIELDS as [string, ...string[]]),
+  op: z.enum(['between', 'gte', 'lte', 'eq']),
+  value: z.union([z.number().finite(), z.boolean(), z.null()]).optional(),
+  min: z.number().finite().nullable().optional(),
+  max: z.number().finite().nullable().optional(),
+}).superRefine((rule, ctx) => {
+  const field = rule.field as FilterRule['field'];
+  if (isBooleanFilterField(field)) {
+    if (rule.op !== 'eq' || typeof rule.value !== 'boolean') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `${field} only supports eq with a boolean value` });
+    }
+    return;
+  }
+  const inBounds = (n: number) => {
+    if (field === 'sizeTier') return n >= 1 && n <= 4 && Number.isInteger(n);
+    if (isPercentFilterField(field)) return n >= 0 && n <= 100;
+    return n >= 0;
+  };
+  if (rule.op === 'between') {
+    const hasMin = typeof rule.min === 'number';
+    const hasMax = typeof rule.max === 'number';
+    if (!hasMin && !hasMax) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'between requires min or max' });
+      return;
+    }
+    if (hasMin && !inBounds(rule.min as number)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid min value for ${field}` });
+    }
+    if (hasMax && !inBounds(rule.max as number)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid max value for ${field}` });
+    }
+    if (hasMin && hasMax && (rule.min as number) > (rule.max as number)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `min must be <= max for ${field}` });
+    }
+  } else {
+    if (typeof rule.value !== 'number' || !inBounds(rule.value)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `Invalid value for ${field}` });
+    }
+  }
+});
+
+const filterRulesSchema = z.array(filterRuleSchema).max(MAX_FILTER_RULES, `Use at most ${MAX_FILTER_RULES} filter rules`).nullable().optional();
+
 const updateSchema = z.object({
   name: profileNameSchema.optional(),
   emoji: z.string().max(4).optional(),
@@ -67,7 +128,31 @@ const updateSchema = z.object({
   // Keyword rules (#1868): comma-separated words, NULL or '' clears the rule.
   include_keywords: keywordsSchema,
   exclude_keywords: keywordsSchema,
+  // Composable range/capability filter rules (JSON array in DB).
+  filter_rules: filterRulesSchema,
+  // When true, re-runs rules even if the rule text itself didn't change.
+  reapply_rules: z.boolean().optional(),
+  conflict_resolution: z.record(z.string(), z.enum(['keep', 'apply'])).optional(),
+  default_conflict_action: z.enum(['keep', 'apply']).optional(),
 });
+
+const previewRulesSchema = z.object({
+  include_keywords: keywordsSchema,
+  exclude_keywords: keywordsSchema,
+  filter_rules: filterRulesSchema,
+});
+
+function buildScoreMap(): Map<number, ModelScoreSnapshot> {
+  const { scores } = getRoutingScores();
+  return new Map(scores.map(s => [s.modelDbId, {
+    reliability: s.reliability,
+    speed: s.speed,
+    intelligence: s.intelligence,
+    score: s.score,
+  }]));
+}
+
+const PROFILE_SELECT_COLS = 'id, name, emoji, color, type, is_favorite, sort_order, auto_sort, routing_strategy, layout_config, auto_include_new_models, include_keywords, exclude_keywords, filter_rules, created_at';
 
 function getId(req: Request): number {
   return parseInt(req.params.id as string);
@@ -81,7 +166,7 @@ function getId(req: Request): number {
 profilesRouter.get('/', (_req: Request, res: Response) => {
   const db = getDb();
   const profiles = db.prepare(`
-    SELECT id, name, emoji, color, type, is_favorite, sort_order, auto_sort, routing_strategy, layout_config, auto_include_new_models, include_keywords, exclude_keywords, created_at
+    SELECT ${PROFILE_SELECT_COLS}
     FROM profiles
     ORDER BY (CASE WHEN type = 'default' THEN 1 ELSE 0 END) DESC, is_favorite DESC, sort_order ASC, id ASC
   `).all();
@@ -205,7 +290,7 @@ profilesRouter.post('/', (req: Request, res: Response) => {
     }
   }
 
-  const created = db.prepare('SELECT id, name, emoji, color, type, is_favorite, sort_order, auto_sort, routing_strategy, layout_config, auto_include_new_models, include_keywords, exclude_keywords, created_at FROM profiles WHERE id = ?').get(profileId);
+  const created = db.prepare(`SELECT ${PROFILE_SELECT_COLS} FROM profiles WHERE id = ?`).get(profileId);
   res.status(201).json(created);
 });
 
@@ -247,9 +332,12 @@ profilesRouter.put('/:id', (req: Request, res: Response) => {
 
   // A built-in chain follows the whole catalog; a rule there would quietly
   // narrow what every new model joins (#1868).
-  if (isProtected && (normalizeKeywords(parsed.data.include_keywords) !== null
-    || normalizeKeywords(parsed.data.exclude_keywords) !== null)) {
-    res.status(403).json({ error: { message: 'Built-in chains cannot have keyword rules' } });
+  if (isProtected && (
+    normalizeKeywords(parsed.data.include_keywords) !== null
+    || normalizeKeywords(parsed.data.exclude_keywords) !== null
+    || (parsed.data.filter_rules != null && parsed.data.filter_rules.length > 0)
+  )) {
+    res.status(403).json({ error: { message: 'Built-in chains cannot have filter or keyword rules' } });
     return;
   }
 
@@ -266,6 +354,9 @@ profilesRouter.put('/:id', (req: Request, res: Response) => {
   const values: any[] = [];
   for (const [key, value] of Object.entries(parsed.data)) {
     if (value !== undefined) {
+      if (key === 'reapply_rules' || key === 'conflict_resolution' || key === 'default_conflict_action') {
+        continue;
+      }
       // Block name/emoji/color edits on protected profiles
       if (isProtected && (key === 'name' || key === 'emoji' || key === 'color')) {
         continue;
@@ -276,6 +367,9 @@ profilesRouter.put('/:id', (req: Request, res: Response) => {
       } else if (key === 'include_keywords' || key === 'exclude_keywords') {
         updates.push(`${key} = ?`);
         values.push(normalizeKeywords(value as string | null));
+      } else if (key === 'filter_rules') {
+        updates.push('filter_rules = ?');
+        values.push(serializeFilterRules(value as FilterRule[] | null));
       } else {
         updates.push(`${key} = ?`);
         values.push(value);
@@ -289,9 +383,18 @@ profilesRouter.put('/:id', (req: Request, res: Response) => {
   }
 
   // A saved rule applies to the catalog as it is now, not only to models a
-  // later sync brings (#1868).
-  if (parsed.data.include_keywords !== undefined || parsed.data.exclude_keywords !== undefined) {
-    applyKeywordRule(db, profileId);
+  // later sync brings (#1868), respecting manual overrides per resolution map.
+  if (
+    parsed.data.include_keywords !== undefined
+    || parsed.data.exclude_keywords !== undefined
+    || parsed.data.filter_rules !== undefined
+    || parsed.data.reapply_rules === true
+  ) {
+    applyProfileRules(db, profileId, {
+      scores: buildScoreMap(),
+      resolution: parsed.data.conflict_resolution,
+      defaultConflictAction: parsed.data.default_conflict_action,
+    });
   }
 
   // If auto_sort was updated to a preset, automatically physically sort the models in DB
@@ -299,8 +402,33 @@ profilesRouter.put('/:id', (req: Request, res: Response) => {
     sortProfileModels(db, profileId, parsed.data.auto_sort);
   }
 
-  const updated = db.prepare('SELECT id, name, emoji, color, type, is_favorite, sort_order, auto_sort, routing_strategy, layout_config, auto_include_new_models, include_keywords, exclude_keywords, created_at FROM profiles WHERE id = ?').get(profileId);
+  const updated = db.prepare(`SELECT ${PROFILE_SELECT_COLS} FROM profiles WHERE id = ?`).get(profileId);
   res.json(updated);
+});
+
+// POST /api/profiles/:id/rules/preview — preview what draft (or saved) rules
+// would add/disable and which manual overrides conflict with them.
+profilesRouter.post('/:id/rules/preview', (req: Request, res: Response) => {
+  const db = getDb();
+  const profileId = getId(req);
+  const profile = db.prepare('SELECT id, type FROM profiles WHERE id = ?').get(profileId) as any;
+  if (!profile) {
+    res.status(404).json({ error: { message: 'Profile not found' } });
+    return;
+  }
+
+  const parsed = previewRulesSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } });
+    return;
+  }
+
+  const preview = previewProfileRules(db, profileId, {
+    includeKeywords: parsed.data.include_keywords,
+    excludeKeywords: parsed.data.exclude_keywords,
+    filterRules: parsed.data.filter_rules as FilterRule[] | null | undefined,
+  }, buildScoreMap());
+  res.json(preview);
 });
 
 // PUT /api/profiles/:id/reorder — update model order + enabled for a profile
@@ -327,15 +455,21 @@ profilesRouter.put('/:id/reorder', (req: Request, res: Response) => {
 
   const transaction = db.transaction(() => {
     // A row a retirement switched off keeps that mark while it stays off, so
-    // lifting the retirement can still switch it back on (#2240).
-    const marked = new Set((db.prepare(
-      'SELECT model_db_id FROM profile_models WHERE profile_id = ? AND disabled_by_retirement = 1',
-    ).all(profileId) as { model_db_id: number }[]).map(r => r.model_db_id));
+    // lifting the retirement can still switch it back on (#2240). Preserve
+    // manual_override across reorders as well.
+    const existing = new Map(
+      (db.prepare(
+        'SELECT model_db_id, disabled_by_retirement, COALESCE(manual_override, 0) AS manual_override FROM profile_models WHERE profile_id = ?',
+      ).all(profileId) as { model_db_id: number; disabled_by_retirement: number; manual_override: number }[])
+        .map(r => [r.model_db_id, r]),
+    );
     db.prepare('DELETE FROM profile_models WHERE profile_id = ?').run(profileId);
-    const insert = db.prepare('INSERT INTO profile_models (profile_id, model_db_id, priority, enabled, disabled_by_retirement) VALUES (?, ?, ?, ?, ?)');
+    const insert = db.prepare('INSERT INTO profile_models (profile_id, model_db_id, priority, enabled, disabled_by_retirement, manual_override) VALUES (?, ?, ?, ?, ?, ?)');
     for (const entry of parsed.data) {
-      const keepMark = !entry.enabled && marked.has(entry.modelDbId) ? 1 : 0;
-      insert.run(profileId, entry.modelDbId, entry.priority, entry.enabled ? 1 : 0, keepMark);
+      const prev = existing.get(entry.modelDbId);
+      const keepMark = !entry.enabled && prev?.disabled_by_retirement === 1 ? 1 : 0;
+      const keepManual = prev?.manual_override === 1 ? 1 : 0;
+      insert.run(profileId, entry.modelDbId, entry.priority, entry.enabled ? 1 : 0, keepMark, keepManual);
     }
   });
   transaction();
@@ -378,7 +512,7 @@ profilesRouter.post('/:id/reset', (req: Request, res: Response) => {
   });
   transaction();
 
-  const updated = db.prepare('SELECT id, name, emoji, color, type, is_favorite, sort_order, auto_sort, routing_strategy, layout_config, auto_include_new_models, include_keywords, exclude_keywords, created_at FROM profiles WHERE id = ?').get(profileId);
+  const updated = db.prepare(`SELECT ${PROFILE_SELECT_COLS} FROM profiles WHERE id = ?`).get(profileId);
   res.json(updated);
 });
 
